@@ -20,7 +20,14 @@ s = ArgParseSettings(description="ALEPH event displays from EDM4HEP files: end, 
     "--events"; default=""; help="Event list, one per line, tab-separated: file  entry  [label]."
     "--label"; default=""; help="Text at the top right of every display (an --events label takes precedence)."
     "--out", "-o"; default="edisplay_out"; help="Output directory."
-    "--views"; default="composite,end,side,3d"; help="Static views: composite (end | side | 3D), end, side, 3d, vertex, map, compact."
+    "--views"; default="composite,end,side,3d"; help="Static views: composite (end | side | 3D), end, side, 3d, vertex, map, compact, portrait (end and side views above the 3D view, for a page), endside (end and side views only); with --highlight also zoommap."
+    "--photons"; action=:store_true; help="Tell the ECAL clusters of photon objects (energy-flow photons) from the other ECAL energy, which is drawn muted."
+    "--no-stats"; action=:store_true; help="Leave the event statistics (tracks, neutral objects, visible energy) out of the footer and centre the legend."
+    "--no-header"; action=:store_true; help="Leave the header (experiment, run and event, label) out of the static views, e.g. for a figure whose caption gives them."
+    "--mute-hcal"; action=:store_true; help="Draw the HCAL energy muted, to leave the emphasis on the ECAL."
+    "--highlight-title"; default="Marked directions"; help="Heading of the --highlight entries in the grouped legend of the portrait view."
+    "--highlight-label"; default="marked direction"; help="Legend text of the --highlight directions; one per group, separated by '|'."
+    "--highlight"; default=""; help="Directions to mark in every view, as THETA,PHI in degrees separated by ';' (e.g. the two photons of a pair: '69.4,246.4;73.4,249.0'). Groups separated by '|' get different line styles and markers."
     "--themes"; default="light,dark"; help="Comma-separated themes: light, dark, dali."
     "--hits"; action=:store_true; help="Mark where tracks cross the VDET/ITC/TPC layers (always on for dali)."
     "--formats"; default="png,pdf"; help="Comma-separated file formats of the static views."
@@ -363,8 +370,19 @@ function goodv0(d, v)
 end
 
 const VIEWS = split(a["views"], ','; keepempty=false)
+# Directions to mark (--highlight), as unit vectors. They are drawn in a deeper shade of the theme's ECAL colour.
+# Groups (separated by '|') differ in line style and marker, and each has its own legend entry.
+const HIGHLIGHT = [(direction=(sind(θ) * cosd(φ), sind(θ) * sind(φ), cosd(θ)), group=group)
+                   for (group, part) in enumerate(split(a["highlight"], '|'))
+                   for (θ, φ) in (parse.(Float64, split(w, ',')) for w in split(part, ';'; keepempty=false))]
+const HIGHLIGHT_STYLES = [(linestyle=:dash, marker=:circle), (linestyle=:dot, marker=:rect), (linestyle=:dashdot, marker=:diamond)]
+const HIGHLIGHT_LABELS = split(a["highlight-label"], '|')
+isempty(HIGHLIGHT) || maximum(h.group for h in HIGHLIGHT) <= length(HIGHLIGHT_STYLES) || error("--highlight: at most $(length(HIGHLIGHT_STYLES)) groups")
+const HIGHLIGHT_SHADE = 0.35   # how far the highlight colour moves from the ECAL colour towards the text colour
+const HIGHLIGHT_MATCH_DEGREES = 3.0   # a marked direction snaps to the nearest ECAL cluster within this angle
 const THEMELIST = split(a["themes"], ','; keepempty=false)
-for v in VIEWS; v in ("composite", "end", "side", "3d", "vertex", "map", "compact") || error("unknown view $v"); end
+for v in VIEWS; v in ("composite", "end", "side", "3d", "vertex", "map", "compact", "portrait", "endside", "zoommap") || error("unknown view $v"); end
+"zoommap" in VIEWS && isempty(HIGHLIGHT) && error("the zoommap view zooms on the --highlight directions")
 for t in THEMELIST; haskey(THEMES, t) || error("unknown theme $t"); end
 
 """Draw one event; returns its output name."""
@@ -387,6 +405,34 @@ function draw_event(d, T, V, entry, label)
     end
     em = onsurface("ElectromagneticClusters", G.ecal[1], G.ecap[3])
     hc = onsurface("HadronicClusters", G.hcal[1], G.hcap[3])
+    # Marked directions: each snaps to the nearest ECAL cluster, if one is close, and is placed on the ECAL inner face.
+    marked = map(HIGHLIGHT) do requested
+        direction = requested.direction
+        nearest, separation = 0, HIGHLIGHT_MATCH_DEGREES
+        for i in eachindex(em.E)
+            angle = acosd(clamp(dot(collect(direction), collect(em.u[i])), -1, 1))
+            if angle < separation; nearest, separation = i, angle; end
+        end
+        u = nearest == 0 ? direction : em.u[nearest]
+        λ = min(G.ecal[1] / max(hypot(u[1], u[2]), 1e-9), G.ecap[3] / max(abs(u[3]), 1e-9))
+        (; u, pos=λ .* u, E=nearest == 0 ? NaN : em.E[nearest], group=requested.group, HIGHLIGHT_STYLES[requested.group]...)
+    end
+    # Azimuth of the 3D view: the default, or with marked directions the one that keeps them best apart on the page.
+    # The smallest distance, as seen by the camera, between any two marked clusters and between a cluster and the vertex
+    # (which would shrink if a path pointed at the camera) is maximised over the azimuth; the elevation is fixed.
+    view_azimuth = 1.22π
+    if !isempty(marked)
+        elevation = .14π
+        points = [[m.pos[3], m.pos[1], m.pos[2]] for m in marked]   # the 3D view's (z, x, y) axes
+        function separation(azimuth)
+            eye = [cos(elevation) * cos(azimuth), cos(elevation) * sin(azimuth), sin(elevation)]
+            right = normalize(cross([0.0, 0.0, 1.0], eye)); up = cross(eye, right)
+            seen = [(dot(p, right), dot(p, up)) for p in points]
+            apart = [hypot(a[1] - b[1], a[2] - b[2]) for (i, a) in enumerate(seen) for b in seen[i+1:end]]
+            min(minimum(apart; init=Inf), minimum(hypot(s...) for s in seen) / 2)
+        end
+        view_azimuth = argmax(separation, range(0, 2π; length=73)[1:end-1])
+    end
     v0daughters = Set(k for v in V for k in daughters(d, v, LINK))
     v0of = Dict(k => v for v in V for k in daughters(d, v, LINK))
     nfrag = count(t -> t.rp == 0, T)
@@ -418,6 +464,17 @@ function draw_event(d, T, V, entry, label)
             for k in span(d, "RecoParticles", "clusters", i); push!(emunsel, Int(cidx[k]) + 1); end
         end
     end
+    # ECAL clusters of the photon objects: neutral particles of energy-flow type 4 (ParticleID.type), through the same links.
+    photonclusters = Set{Int}()
+    if a["photons"] && length(unique(col(d, "_RecoParticles_clusters.collectionID"))) == 1
+        kind = Dict(Int(i) + 1 => Int(k) for (i, k) in zip(col(d, "_ParticleID_particle.index"), col(d, "ParticleID.type")))
+        cidx = col(d, "_RecoParticles_clusters.index")
+        for i in eachindex(E)
+            (q[i] == 0 && get(kind, i, -1) == 4) || continue
+            for k in span(d, "RecoParticles", "clusters", i); push!(photonclusters, Int(cidx[k]) + 1); end
+        end
+    end
+    isphoton(i) = !a["photons"] || i in photonclusters
     a["no-html"] || write_html(name, run, evn, label, paths, em, hc, V, ax3, ngood, nneu, sum(E), emunsel)
     @info "$name: $(length(T)) tracks ($ngood selected), $(length(V)) V⁰, $(length(em.E)) ECAL + $(length(hc.E)) HCAL clusters; $nfrag track fragments without a reco particle not drawn"
     a["no-static"] && return name
@@ -426,6 +483,11 @@ function draw_event(d, T, V, entry, label)
         showhits = a["hits"] || th.padrows
         tname = a["hits"] && !th.padrows ? "$(base)_hits" : base
         tc(p) = p.v0 ? th.v0 : p.good ? th.track : th.other
+        hadronic = a["mute-hcal"] ? th.muted : th.hc
+        otherecal = th.muted   # ECAL energy that does not belong to a photon (--photons)
+        highlight = let ecal = Makie.to_color(th.em), text = Makie.to_color(th.fg), w = HIGHLIGHT_SHADE
+            RGBAf((1 - w) * ecal.r + w * text.r, (1 - w) * ecal.g + w * text.g, (1 - w) * ecal.b + w * text.b, 1)
+        end
         tw(p) = p.good || p.v0 ? 1.9 : .9
         # Calorimeter energy as histograms: ECAL in 1.875° bins (two ECAL towers), HCAL in its 3.75°
         # towers, each bar rising from the outer face of its calorimeter, length logarithmic in energy.
@@ -442,11 +504,27 @@ function draw_event(d, T, V, entry, label)
                       color=col, strokecolor=(th.bg, .6), strokewidth=.4)
             end
         end
+        # One outlined bar per cluster, the longest first, so that neighbouring clusters and clusters at the same azimuth
+        # but different polar angles stay distinguishable (the histogram adds them up).
+        function clusterbars!(ax, c, which, a0, rot, full, col, width)
+            for i in sort(which; by=i -> -c.E[i])
+                φ = atan(c.y[i], c.x[i]); φ0, φ1 = φ - deg2rad(width / 2), φ + deg2rad(width / 2)
+                r0 = fish(facedist(a0, mod(φ, 2π); rot)); r1 = r0 + barlen(c.E[i], full)
+                poly!(ax, Point2f[(r0 * cos(φ0), r0 * sin(φ0)), (r1 * cos(φ0), r1 * sin(φ0)), (r1 * cos(φ1), r1 * sin(φ1)), (r0 * cos(φ1), r0 * sin(φ1))];
+                      color=col, strokecolor=th.bg, strokewidth=1.2)
+            end
+        end
         function draw_end!(ax; zoom=false)
             endview_detector!(ax, th; zoom)
             if !zoom
-                histo!(ax, em, G.ecal[2], G.ecalrot, 28.0, th.em, 1.875)   # from the ECAL outer face, as DALI
-                histo!(ax, hc, G.hcal[2], 0.0, 40.0, th.hc, 3.75)          # from the HCAL outer face
+                if a["photons"]   # the other ECAL energy as a muted histogram, then each photon cluster as its own bar
+                    rest = [i for i in eachindex(em.E) if !isphoton(i)]
+                    histo!(ax, (E=em.E[rest], u=em.u[rest], x=em.x[rest], y=em.y[rest], z=em.z[rest]), G.ecal[2], G.ecalrot, 28.0, otherecal, 1.875)
+                    clusterbars!(ax, em, [i for i in eachindex(em.E) if isphoton(i)], G.ecal[2], G.ecalrot, 28.0, th.em, 1.875)
+                else
+                    histo!(ax, em, G.ecal[2], G.ecalrot, 28.0, th.em, 1.875)   # from the ECAL outer face, as DALI
+                end
+                histo!(ax, hc, G.hcal[2], 0.0, 40.0, hadronic, 3.75)          # from the HCAL outer face
             end
             for p in paths[order]
                 length(p.pts) < 2 && continue
@@ -467,17 +545,25 @@ function draw_event(d, T, V, entry, label)
             for v in V
                 scatter!(ax, [zoom ? Point2f(v.pos[1], v.pos[2]) : fishpt(v.pos[1], v.pos[2])]; color=th.v0, marker=:diamond, markersize=zoom ? 16 : 10, strokecolor=th.bg, strokewidth=.8)
             end
+            if !zoom
+                for m in marked
+                    face = fishpt(m.pos[1], m.pos[2])
+                    lines!(ax, [Point2f(0, 0), face]; color=highlight, linewidth=2.5, linestyle=m.linestyle)
+                    scatter!(ax, [face]; marker=m.marker, markersize=24, color=(highlight, 0), strokecolor=highlight, strokewidth=3)
+                end
+            end
             lim = zoom ? 40 : 172; limits!(ax, -lim, lim, -lim, lim)
             zoom && scalebar!(ax, th, 24, -36, 10, "10 cm")   # the fish-eye view has no single scale
         end
         function draw_side!(ax)
             sideview_detector!(ax, th)
             k = SIDEHALF / 172   # calorimeter bars: the end view's display units → cm of the linear view
-            for (c, cc, full) in ((em, th.em, 22.0), (hc, th.hc, 34.0)), i in eachindex(c.E)
+            for (c, cc, full) in ((em, th.em, 22.0), (hc, hadronic, 34.0)), i in eachindex(c.E)
                 u = c.u[i]; s = sign(c.y[i]) * hypot(u[1], u[2]); p0 = Point2f(c.z[i], sign(c.y[i]) * hypot(c.x[i], c.y[i]))
                 d = Point2f(u[3], s); n = Point2f(-d[2], d[1]) * 2.5 * k
                 p1 = p0 + k * barlen(c.E[i], full) * d
-                poly!(ax, Point2f[p0 - n, p1 - n, p1 + n, p0 + n]; color=cc, strokewidth=0)
+                poly!(ax, Point2f[p0 - n, p1 - n, p1 + n, p0 + n]; color=(c === em && !isphoton(i)) ? otherecal : cc,
+                      strokecolor=th.bg, strokewidth=(a["photons"] && c === em && isphoton(i)) ? 1.2 : 0)   # photon clusters outlined, to tell neighbours apart
             end
             for p in paths[order]
                 length(p.pts) < 2 && continue
@@ -488,6 +574,11 @@ function draw_event(d, T, V, entry, label)
             end
             ρ = sign(ax3[2]) * norm(ax3[1:2]); sc = 1e4 / hypot(ax3[3], ρ)
             lines!(ax, [Point2f(-sc * ax3[3], -sc * ρ), Point2f(sc * ax3[3], sc * ρ)]; color=(th.axis, .5), linestyle=:dot, linewidth=1.2)
+            for m in marked
+                face = Point2f(m.pos[3], sign(m.pos[2]) * hypot(m.pos[1], m.pos[2]))
+                lines!(ax, [Point2f(0, 0), face]; color=highlight, linewidth=2.5, linestyle=m.linestyle)
+                scatter!(ax, [face]; marker=m.marker, markersize=24, color=(highlight, 0), strokecolor=highlight, strokewidth=3)
+            end
             limits!(ax, -SIDEHALF, SIDEHALF, -SIDEHALF, SIDEHALF)
         end
         function draw_3d!(ax)
@@ -497,48 +588,94 @@ function draw_event(d, T, V, entry, label)
                 length(p.pts) < 2 && continue
                 lines!(ax, [P(x, y, z) for (x, y, z) in p.pts]; color=tc(p), linewidth=tw(p))
             end
-            for (c, cc, dep, lw, rin, zin) in ((em, th.em, 40.0, 6, G.ecal[1], G.ecap[3]), (hc, th.hc, 45.0, 9, G.ecal[2] + 4, G.ecap[4] + 4)), i in eachindex(c.E)
+            for (c, cc, dep, lw, rin, zin) in ((em, th.em, 40.0, 6, G.ecal[1], G.ecap[3]), (hc, hadronic, 45.0, 9, G.ecal[2] + 4, G.ecap[4] + 4)), i in eachindex(c.E)
                 u = c.u[i]; λ = min(rin / max(hypot(u[1], u[2]), 1e-9), zin / max(abs(u[3]), 1e-9)); p0 = P((λ .* u)...)
-                linesegments!(ax, Point3f[p0, Point3f(p0 + barlen(c.E[i], dep) * P(u[1], u[2], u[3]))]; color=cc, linewidth=lw)
+                linesegments!(ax, Point3f[p0, Point3f(p0 + barlen(c.E[i], dep) * P(u[1], u[2], u[3]))];
+                              color=(c === em && !isphoton(i)) ? otherecal : cc, linewidth=lw)
             end
             for v in V; scatter!(ax, [P(v.pos...)]; color=th.v0, marker=:diamond, markersize=10); end
             lines!(ax, [P((-430 .* ax3)...), P((430 .* ax3)...)]; color=(th.axis, .55), linestyle=:dot, linewidth=1.2)
+            for m in marked   # the path from the vertex, and the cluster's bar again in the highlight colour
+                face = P(m.pos...)
+                lines!(ax, [P(0, 0, 0), face]; color=highlight, linewidth=2.2, linestyle=m.linestyle)
+                isfinite(m.E) && linesegments!(ax, Point3f[face, Point3f(face + barlen(m.E, 40.0) * P(m.u...))]; color=highlight, linewidth=8)
+            end
             limits!(ax, -300, 300, -275, 275, -275, 275)
         end
-        function draw_map!(ax)
+        function draw_map!(ax; zoom=false)
             θφ(x, y, z) = (rad2deg(mod(atan(y, x), 2π)), rad2deg(atan(hypot(x, y), z)))
-            for (c, cc, lab) in ((hc, th.hc, "hadronic cluster"), (em, th.em, "electromagnetic cluster"))
+            scale = zoom ? 3.0 : 1.0   # larger markers in the zoomed map
+            for (c, cc, lab) in ((hc, hadronic, "hadronic cluster"), (em, th.em, "electromagnetic cluster"))
                 isempty(c.E) && continue
                 scatter!(ax, [Point2f(θφ(c.x[i], c.y[i], c.z[i])...) for i in eachindex(c.E)]; color=(cc, .85), marker=:rect,
-                         markersize=5 .+ 5 .* sqrt.(c.E), strokewidth=0, label=lab)
+                         markersize=scale .* (5 .+ 5 .* sqrt.(c.E)), strokewidth=0, label=lab)
             end
             tr = [i for i in eachindex(q) if q[i] != 0]
             scatter!(ax, [Point2f(θφ(px[i], py[i], pz[i])...) for i in tr]; color=th.track, marker=:xcross,
-                     markersize=6 .+ 3 .* sqrt.(E[tr]), label="track (momentum direction)")
-            limits!(ax, 0, 360, 0, 180); ax.yreversed = true
+                     markersize=scale .* (6 .+ 3 .* sqrt.(E[tr])), label="track (momentum direction)")
+            centres = [Point2f(θφ(m.pos...)...) for m in marked]
+            isempty(centres) || scatter!(ax, centres; marker=[m.marker for m in marked], markersize=zoom ? 70 : 26, color=(highlight, 0),
+                                         strokecolor=highlight, strokewidth=3)   # no legend entry: its marker would be the full-size ring
+            if zoom   # a square window around the marked directions (no wrap-around in φ)
+                φs, θs = first.(centres), last.(centres)
+                half = max(12.0, 2.5 * max(maximum(φs) - minimum(φs), maximum(θs) - minimum(θs)))
+                limits!(ax, sum(φs) / length(φs) - half, sum(φs) / length(φs) + half, sum(θs) / length(θs) - half, sum(θs) / length(θs) + half)
+            else
+                limits!(ax, 0, 360, 0, 180)
+            end
+            ax.yreversed = true
             axislegend(ax; position=:rb, framevisible=false, backgroundcolor=(th.bg, .85), labelcolor=th.fg, labelsize=16, patchsize=(14, 14), rowgap=0)
         end
-        legend_elems = [LineElement(color=th.track, linewidth=3), LineElement(color=th.other, linewidth=2),
+        legend_elems = Any[LineElement(color=th.track, linewidth=3), LineElement(color=th.other, linewidth=2),
                         LineElement(color=th.v0, linewidth=3), MarkerElement(color=th.v0, marker=:diamond, markersize=13),
-                        LineElement(color=th.em, linewidth=8), LineElement(color=th.hc, linewidth=8),
+                        LineElement(color=th.em, linewidth=8), LineElement(color=hadronic, linewidth=8),
                         LineElement(color=(th.axis, .6), linestyle=:dot, linewidth=2)]
         legend_labels = ["selected track", "other track", "V⁰ daughter", "V⁰ vertex", "ECAL energy", "HCAL energy", "sphericity axis"]
+        if a["photons"]
+            k = findfirst(==("ECAL energy"), legend_labels)
+            legend_labels[k] = "photon (ECAL)"
+            insert!(legend_elems, k + 1, LineElement(color=otherecal, linewidth=8)); insert!(legend_labels, k + 1, "other ECAL energy")
+        end
+        for group in unique(m.group for m in marked)
+            style = HIGHLIGHT_STYLES[group]
+            push!(legend_elems, [LineElement(color=highlight, linestyle=style.linestyle, linewidth=3),
+                                 MarkerElement(color=(highlight, 0), marker=style.marker, markersize=16, strokecolor=highlight, strokewidth=3)])
+            push!(legend_labels, String(HIGHLIGHT_LABELS[min(group, end)]))
+        end
         if showhits
             push!(legend_elems, MarkerElement(color=th.track, marker=:circle, markersize=8, strokecolor=th.bg, strokewidth=.7))
             push!(legend_labels, "VDET/ITC/TPC layer crossings")
         end
+        if isempty(V)   # no V⁰ in this event: leave its two entries out
+            keep = [!startswith(l, "V⁰") for l in legend_labels]
+            legend_elems, legend_labels = legend_elems[keep], legend_labels[keep]
+        end
+        # The same entries sorted under headings, for the layouts with room for a legend block.
+        heading(l) = l in ("ECAL energy", "photon (ECAL)", "other ECAL energy", "HCAL energy") ? 2 :
+                     l in String.(HIGHLIGHT_LABELS) ? 3 : 1
+        headings = ["Tracks and event axis", "Calorimeter energy", a["highlight-title"]]
+        used = [g for g in 1:3 if any(heading(l) == g for l in legend_labels)]
+        grouped_elems = [legend_elems[[heading(l) == g for l in legend_labels]] for g in used]
+        grouped_labels = [legend_labels[[heading(l) == g for l in legend_labels]] for g in used]
         stats = @sprintf("%d selected tracks  ·  %d neutral objects  ·  %d V⁰  ·  %.1f GeV visible", ngood, nneu, length(V), sum(E))
         # Header: experiment and event on the left, the label large on the right; footer: one legend row and one stats line.
-        function header!(f, cols; size=30, lsize=size + 4)
-            Label(f[0, cols], EXPERIMENT * "    run $run · event $evn"; halign=:left, tellwidth=false, fontsize=size, color=th.fg, font=:bold)
-            isempty(label) || Label(f[0, cols], label; halign=:right, tellwidth=false, fontsize=lsize, color=th.fg, font=:bold)
+        function header!(f, cols; size=30, lsize=size + 4, stacked=false)
+            a["no-header"] && return
+            title = EXPERIMENT * "    run $run · event $evn"
+            if stacked && !isempty(label)   # a narrow figure: the label on its own line, so that it cannot run into the title
+                Label(f[0, cols], title * "\n" * label; halign=:left, justification=:left, tellwidth=false, fontsize=size, color=th.fg, font=:bold)
+            else
+                Label(f[0, cols], title; halign=:left, tellwidth=false, fontsize=size, color=th.fg, font=:bold)
+                isempty(label) || Label(f[0, cols], label; halign=:right, tellwidth=false, fontsize=lsize, color=th.fg, font=:bold)
+            end
         end
         function footer!(f, cols; size=20)
-            Legend(f[2, cols], legend_elems, legend_labels; orientation=:horizontal, tellwidth=false, tellheight=true, halign=:left,
+            Legend(f[2, cols], legend_elems, legend_labels; orientation=:horizontal, tellwidth=false, tellheight=true, halign=a["no-stats"] ? :center : :left,
                    labelsize=size, labelcolor=th.fg, framevisible=false, backgroundcolor=(th.bg, 0), patchsize=(34, 14), colgap=26)
-            Label(f[2, cols], stats; halign=:right, tellwidth=false, fontsize=size, color=th.muted)
+            # with marked directions the legend fills the row, so the statistics go on a row of their own
+            a["no-stats"] || Label(f[isempty(marked) ? 2 : 3, cols], stats; halign=:right, tellwidth=false, fontsize=size, color=th.muted)
         end
-        newaxis3(pos) = (ax = Axis3(pos; aspect=:data, perspectiveness=.4, azimuth=1.22π, elevation=.14π, backgroundcolor=th.bg,
+        newaxis3(pos; kw...) = (ax = Axis3(pos; aspect=:data, perspectiveness=.4, azimuth=view_azimuth, elevation=.14π, backgroundcolor=th.bg, kw...,
                                     protrusions=0, viewmode=:fitzoom);
                          hidedecorations!(ax); ax.xspinesvisible = ax.yspinesvisible = ax.zspinesvisible = false;
                          ax.xgridvisible = ax.ygridvisible = ax.zgridvisible = false; ax)
@@ -552,6 +689,35 @@ function draw_event(d, T, V, entry, label)
                        labelsize=24, labelcolor=th.fg, framevisible=false, backgroundcolor=(th.bg, 0), patchsize=(34, 14), colgap=26)
                 colgap!(f.layout, 10); rowgap!(f.layout, 4)
                 savefig(f, "$(name)_compact_$tname")
+            elseif view == "portrait"
+                # for a page of a document: the end and side views side by side, the 3D view below them across the full
+                # width, and larger text than the composite
+                f = Figure(size=(1800, 2300), backgroundcolor=th.bg, figure_padding=(18, 18, 12, 12))
+                header!(f, 1:2; size=34, stacked=true)
+                draw_end!(blankaxis(f[1, 1], th)); draw_side!(blankaxis(f[1, 2], th))
+                # The 3D view fits its drawing into a box with wide margins, so its axis is made larger than its cell (and
+                # transparent, since it then overlaps its neighbours' margins): the detector fills the width of the page.
+                draw_3d!(newaxis3(f[2, 1:2]; width=1500, height=1500, tellwidth=false, tellheight=false, backgroundcolor=:transparent))
+                # one column per heading: with as many banks as the longest group has entries, each group is a single column
+                Legend(f[3, 1:2], grouped_elems, grouped_labels, headings[used]; orientation=:horizontal, nbanks=maximum(length.(grouped_labels)),
+                       titleposition=:top, tellwidth=false, tellheight=true, halign=:center, labelsize=30, titlesize=30, titlefont=:bold,
+                       titlecolor=th.fg, titlehalign=:left, labelcolor=th.fg, framevisible=false, backgroundcolor=(th.bg, 0), patchsize=(44, 18),
+                       groupgap=70, rowgap=6, titlegap=10)
+                rowsize!(f.layout, 1, Aspect(1, 1.0))   # square end and side views
+                colgap!(f.layout, 12); rowgap!(f.layout, 6)
+                savefig(f, "$(name)_portrait_$tname")
+            elseif view == "endside"
+                # the end and side views only, with the grouped legend: half a page of a document
+                f = Figure(size=(1800, 1250), backgroundcolor=th.bg, figure_padding=(18, 18, 12, 12))
+                header!(f, 1:2; size=34, stacked=true)
+                draw_end!(blankaxis(f[1, 1], th)); draw_side!(blankaxis(f[1, 2], th))
+                Legend(f[2, 1:2], grouped_elems, grouped_labels, headings[used]; orientation=:horizontal, nbanks=maximum(length.(grouped_labels)),
+                       titleposition=:top, tellwidth=false, tellheight=true, halign=:center, labelsize=30, titlesize=30, titlefont=:bold,
+                       titlecolor=th.fg, titlehalign=:left, labelcolor=th.fg, framevisible=false, backgroundcolor=(th.bg, 0), patchsize=(44, 18),
+                       groupgap=70, rowgap=6, titlegap=10)
+                rowsize!(f.layout, 1, Aspect(1, 1.0))
+                colgap!(f.layout, 12); rowgap!(f.layout, 6)
+                savefig(f, "$(name)_endside_$tname")
             elseif view == "composite"
                 # three equal panels: end view, side view, 3D view
                 f = Figure(size=(2700, 1080), backgroundcolor=th.bg, figure_padding=(26, 26, 14, 14))
@@ -561,9 +727,10 @@ function draw_event(d, T, V, entry, label)
                 colgap!(f.layout, 18); rowgap!(f.layout, 8)
                 savefig(f, "$(name)_composite_$tname")
             else
-                sz = Dict("end" => (1150, 1250), "side" => (1150, 1250), "3d" => (1250, 1250), "vertex" => (1000, 1100), "map" => (1300, 820))[view]
+                sz = Dict("end" => (1150, 1250), "side" => (1150, 1250), "3d" => (1250, 1250), "vertex" => (1000, 1100), "map" => (1300, 820),
+                          "zoommap" => (1100, 1150))[view]
                 g = Figure(size=sz, backgroundcolor=th.bg, figure_padding=(20, 20, 12, 12))
-                header!(g, 1; size=24, lsize=28)
+                header!(g, 1; size=24, lsize=28, stacked=length(label) > 30)
                 if view == "end"
                     draw_end!(blankaxis(g[1, 1], th))
                 elseif view == "side"
@@ -572,6 +739,9 @@ function draw_event(d, T, V, entry, label)
                     draw_end!(blankaxis(g[1, 1], th); zoom=true)
                 elseif view == "3d"
                     draw_3d!(newaxis3(g[1, 1]))
+                elseif view == "zoommap"
+                    ax = themedaxis(g[1, 1], th; xlabel="φ [°]", ylabel="θ [°]", xlabelsize=22, ylabelsize=22, xticklabelsize=18, yticklabelsize=18,
+                                    aspect=DataAspect()); draw_map!(ax; zoom=true)
                 else
                     ax = themedaxis(g[1, 1], th; xlabel="φ [°]", ylabel="θ [°]", xticks=0:90:360, yticks=0:45:180, xlabelsize=22, ylabelsize=22,
                                     xticklabelsize=18, yticklabelsize=18); draw_map!(ax)

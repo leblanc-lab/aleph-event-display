@@ -58,8 +58,15 @@ Options:
 
 | option | default | meaning |
 |---|---|---|
-| `--views` | `composite,end,side,3d` | also `vertex` (zoom on the vertex region), `map` (θ–φ of clusters and tracks), `compact` (smaller composite for a document) |
+| `--views` | `composite,end,side,3d` | also `vertex` (zoom on the vertex region), `map` (θ–φ of clusters and tracks), `compact` (smaller composite for a document), `portrait` (end and side views above the 3D view, with larger text, for a page), `endside` (end and side views only, with the same text size) |
 | `--themes` | `light,dark` | also `dali`: blue page, red calorimeters, yellow tracks, in the style of ALEPH's DALI |
+| `--highlight "θ,φ;θ,φ"` | none | directions to mark in every view, in degrees (e.g. the two photons of a pair): a dashed path from the vertex and a ring at the calorimeter face; each snaps to the nearest ECAL cluster within 3°. Groups separated by `\|` get different line styles and markers (up to three). Adds the view `zoommap` (θ–φ close-up) The 3D view is turned about the beam axis to keep the marked clusters apart |
+| `--photons` | off | draw the ECAL clusters of photon objects (energy-flow photons) in the ECAL colour and the other ECAL energy muted |
+| `--no-stats` | off | leave the event statistics out of the footer and centre the legend |
+| `--no-header` | off | leave the header (experiment, run and event, label) out of the static views |
+| `--mute-hcal` | off | draw the HCAL energy muted |
+| `--highlight-title TEXT` | `Marked directions` | heading of the marked entries in the grouped legend of the `portrait` view |
+| `--highlight-label TEXT` | `marked direction` | legend text of the `--highlight` directions, one per group, separated by `\|` |
 | `--hits` | off | mark the layer crossings (always on for `dali`) |
 | `--label TEXT` | none | large text at the top right, e.g. a classifier score; the third column of `--events` sets it per event |
 | `--formats` | `png,pdf` | file formats of the static views |
